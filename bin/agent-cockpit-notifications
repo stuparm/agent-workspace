@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+# The sidebar's notification centre. The only writer of its file: any tool publishes with
+# `add`, the sidebar shows the oldest ones (AC_NOTIFY_SHOW, default 4) and drops them with
+# `remove` (d on the selected row).
+#
+# Usage:
+#   agent-cockpit-notifications add TEXT [URL]   append one, oldest first; prints its id
+#   agent-cockpit-notifications remove ID        remove that one and print it (nothing if it's gone)
+#   agent-cockpit-notifications list             print them, oldest first: id<TAB>text<TAB>url
+#   agent-cockpit-notifications path             print the file's path
+#
+# File: ${XDG_STATE_HOME:-~/.local/state}/agent-cockpit/notifications.tsv, one per line,
+# id<TAB>text<TAB>url, in the order they arrived. State, not cache: a pending notification
+# must not vanish with a cleared cache. Write it only through this command: add and remove
+# both take the lock, so an add isn't lost in a remove's rewrite. (A lock left by a killed
+# writer is broken after STALE_S; two waiters breaking it at once could still race.)
+#
+# TEXT is one line of plain text: control characters (tabs, newlines, ESC) become spaces, so
+# a publisher can neither break the format nor send terminal sequences to the sidebar. URL
+# must be http(s); the sidebar puts it behind the text (OSC 8: cmd+click opens it) and ↵
+# opens it in the browser.
+
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/agent-cockpit"
+FILE="$STATE_DIR/notifications.tsv"
+LOCK="$FILE.lock.d"
+# Writes take milliseconds: a lock older than this was left by a writer that was killed
+STALE_S=10
+
+die() {
+    printf 'agent-cockpit-notifications: %s\n' "$*" >&2
+    exit 2
+}
+
+usage() {
+    sed -n '8,12p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2
+}
+
+# One line of plain text → REPLY
+one_line() {
+    REPLY="${1//[[:cntrl:]]/ }"
+}
+
+mtime() {
+    # GNU stat, then BSD stat. Not the other way round: GNU reads `-f` as --file-system, prints a
+    # block about the file system and fails, so `||` would append the time to that block.
+    stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null
+}
+
+lock() {
+    local tries=0 since
+    [[ -d "$STATE_DIR" ]] || mkdir -p "$STATE_DIR" || exit 1
+    while ! mkdir "$LOCK" 2>/dev/null; do
+        tries=$(( tries + 1 ))
+        if (( tries == 1 || tries % 20 == 0 )); then
+            since=$(mtime "$LOCK") || since=""
+            if [[ "$since" =~ ^[0-9]+$ ]] && (( $(date +%s) - since > STALE_S )); then
+                rmdir "$LOCK" 2>/dev/null
+                continue
+            fi
+        fi
+        (( tries > 200 )) && die "the file is locked ($LOCK)"
+        sleep 0.05
+    done
+    trap 'rm -f "$TMP"; rmdir "$LOCK" 2>/dev/null' EXIT
+}
+
+# The temp file of a remove, cleaned up by the EXIT trap if the writer is killed mid-way
+TMP=""
+
+cmd_add() {
+    local text url id
+    one_line "${1:-}"; text="$REPLY"
+    one_line "${2:-}"; url="${REPLY// /}"
+    [[ -z "$url" || "$url" =~ ^https?://[^[:space:]]+$ ]] || die "the URL must start with http:// or https://"
+    [[ -n "$text" ]] || text="$url"
+    [[ -n "$text" ]] || die "nothing to add: give a text, a URL or both"
+    id="$(date +%s)-$$-$RANDOM"
+    lock
+    # A line written some other way without its newline would swallow this one
+    if [[ -s "$FILE" && -n "$(tail -c 1 "$FILE")" ]]; then
+        printf '\n' >> "$FILE" || exit 1
+    fi
+    printf '%s\t%s\t%s\n' "$id" "$text" "$url" >> "$FILE" || exit 1
+    printf '%s\n' "$id"
+}
+
+# Prints the removed line, so a caller can log it and it can be added again
+cmd_remove() {
+    local id="${1:-}" line removed=""
+    [[ -n "$id" && "$id" != *$'\t'* ]] || die "remove needs an id (see: list)"
+    lock
+    [[ -f "$FILE" ]] || exit 0
+    TMP=$(mktemp "$STATE_DIR/.notifications.XXXXXX") || exit 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ -z "$removed" && "${line%%$'\t'*}" == "$id" ]]; then
+            removed="$line"
+            continue
+        fi
+        printf '%s\n' "$line"
+    done < "$FILE" > "$TMP"
+    if [[ -n "$removed" ]]; then
+        mv -f "$TMP" "$FILE" || exit 1
+        printf '%s\n' "$removed"
+    fi
+}
+
+cmd_list() {
+    [[ -f "$FILE" ]] || exit 0
+    cat "$FILE"
+}
+
+case "${1:-}" in
+    add)    shift; (( $# >= 1 && $# <= 2 )) || usage; cmd_add "$@" ;;
+    remove) shift; (( $# == 1 )) || usage; cmd_remove "$1" ;;
+    list)   cmd_list ;;
+    path)   printf '%s\n' "$FILE" ;;
+    *)      usage ;;
+esac

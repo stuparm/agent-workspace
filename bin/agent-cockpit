@@ -52,6 +52,7 @@ Layout:
 Keys:
   prefix + F1-F4   focus agent pane 1-4
   prefix + F5      focus cockpit sidebar
+  prefix + F6      focus the pane under the sidebar (with AC_SIDEBAR_BOTTOM)
 
 Sidebar (↑↓ to pick, ↵ to open), per agent folder:
   GoLand, VS Code  open the folder in the IDE
@@ -84,6 +85,19 @@ Sidebar usage limits (environment variable, needs ./install.sh):
   Example: AC_USAGE=claude agent-cockpit
   Read when the session is created; for a running session, restart the sidebar
   (prefix + F5, Ctrl-C, then: AC_USAGE=claude agent-cockpit-sidebar <session>).
+
+Sidebar notifications (any tool publishes with agent-cockpit-notifications add TEXT [URL]):
+  AC_NOTIFY_SHOW   how many of the oldest notifications to show (default: 4; 0 turns the
+                   section off, e.g. when the pane under the sidebar shows notifications)
+
+Pane under the sidebar (environment variable, read when the session is created):
+  AC_SIDEBAR_BOTTOM  a command to run in a pane below the sidebar, such as a terminal inbox
+                     or a monitor (default: unset = no pane). The sidebar keeps its pane
+                     exactly as tall as what it shows; the pane below gets the rest. The
+                     command runs in a shell, so quitting it leaves a prompt to start it again.
+                     Left out when the terminal has fewer than 40 lines.
+
+  Example: AC_SIDEBAR_BOTTOM="htop" AC_NOTIFY_SHOW=0 agent-cockpit
 EOF
     exit 1
 }
@@ -223,9 +237,14 @@ create_session() {
     local clear_notif_cmd
     clear_notif_cmd="$(command -v agent-cockpit-clear-notif)"
 
-    local cols rows
-    cols=$(tput cols 2>/dev/null) || cols=200
-    rows=$(tput lines 2>/dev/null) || rows=50
+    # The terminal's size, read from the tty itself: tput with its output captured and stderr
+    # silenced sees no terminal and reports 80x24, which would always leave out the pane below
+    # the sidebar (AC_SIDEBAR_BOTTOM needs 40 lines)
+    local cols=200 rows=50 size
+    size=$(stty size 2>/dev/null </dev/tty) || size=""
+    case "$size" in
+        [1-9]*" "[1-9]*) rows=${size% *}; cols=${size#* } ;;
+    esac
 
     # ── Window 0: 2x2 agent grid (80%) + sidebar (20%) ──
 
@@ -254,6 +273,18 @@ create_session() {
     tmux split-window -t "$pane_a3" -h -p 50
     local pane_a4
     pane_a4=$(tmux display-message -t "$SESSION:0" -p '#{pane_id}')
+
+    # Optional pane under the sidebar (AC_SIDEBAR_BOTTOM). The sidebar resizes its own pane to
+    # what it shows once it runs, so no size is set here. A terminal too short for both keeps
+    # today's layout: the sidebar needs about 30 rows, the pane below a few, plus borders.
+    local pane_bottom=""
+    if [ -n "${AC_SIDEBAR_BOTTOM:-}" ]; then
+        if [ "$rows" -ge 40 ]; then
+            pane_bottom=$(tmux split-window -v -d -P -F '#{pane_id}' -t "$pane_sidebar")
+        else
+            echo "agent-cockpit: AC_SIDEBAR_BOTTOM needs a terminal of 40 lines or more; left out" >&2
+        fi
+    fi
 
     # ── Session options ──
 
@@ -295,6 +326,18 @@ create_session() {
     tmux select-pane -t "$pane_sidebar" -T "Cockpit"
     if [ "$FOCUS" = false ]; then
         tmux select-pane -t "$pane_sidebar" -P 'bg=#141413,fg=#d97757'
+    fi
+    if [ -n "$pane_bottom" ]; then
+        # Titled after the command's name ('#' would start a tmux format), and pinned:
+        # a shell prompt or the program could otherwise retitle it
+        local bottom_title
+        bottom_title=$(basename -- "${AC_SIDEBAR_BOTTOM%% *}")
+        tmux select-pane -t "$pane_bottom" -T "${bottom_title//#/##}"
+        tmux set-option -p -t "$pane_bottom" allow-set-title off 2>/dev/null || true
+        if [ "$FOCUS" = false ]; then
+            # The sidebar's background only: the program keeps its own text colours
+            tmux select-pane -t "$pane_bottom" -P 'bg=#141413'
+        fi
     fi
 
     # ── Store pane mappings in session environment ──
@@ -349,6 +392,11 @@ HOOKEOF
     # prefix + F5 to focus cockpit sidebar
     tmux bind-key -T prefix F5 select-pane -t "$pane_sidebar"
 
+    # prefix + F6 to focus the pane under the sidebar
+    if [ -n "$pane_bottom" ]; then
+        tmux bind-key -T prefix F6 select-pane -t "$pane_bottom"
+    fi
+
     # ── Layout proportions ──
     # Force correct proportions (sidebar 20%, each agent column 40%)
     # and re-apply on every terminal resize so proportions survive
@@ -360,13 +408,23 @@ HOOKEOF
 
     # ── Start sidebar display ──
 
-    # AC_USAGE is passed explicitly: the pane's shell gets the tmux server's environment,
-    # which misses a one-off `AC_USAGE=claude agent-cockpit`
+    # AC_USAGE and AC_NOTIFY_SHOW are passed explicitly: the pane's shell gets the tmux
+    # server's environment, which misses a one-off `AC_USAGE=claude agent-cockpit`
     local usage_env=""
     if [ -n "${AC_USAGE:-}" ]; then
         usage_env="AC_USAGE=${AC_USAGE//[^a-z,]/} "
     fi
+    if [ -n "${AC_NOTIFY_SHOW:-}" ]; then
+        usage_env="${usage_env}AC_NOTIFY_SHOW=${AC_NOTIFY_SHOW//[^0-9]/} "
+    fi
     tmux send-keys -t "$pane_sidebar" "${usage_env}agent-cockpit-sidebar $SESSION" Enter
+
+    # The command under the sidebar, typed literally (-l): a word like Space or a trailing ;
+    # would otherwise be read as a tmux key or command
+    if [ -n "$pane_bottom" ]; then
+        tmux send-keys -t "$pane_bottom" -l -- "$AC_SIDEBAR_BOTTOM"
+        tmux send-keys -t "$pane_bottom" Enter
+    fi
 
     # ── Focus agent 1, switch to main window, attach ──
 

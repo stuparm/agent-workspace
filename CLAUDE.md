@@ -13,6 +13,7 @@ bin/
   agent-cockpit-statusline   # Claude Code statusLine wrapper — records rate_limits, then runs the user's statusline
   agent-cockpit-usage-write  # Only writer of the usage cache (~/.cache/agent-cockpit/usage/<harness>.tsv) — atomic, merges stale reports
   agent-cockpit-usage-codex  # Codex usage producer — reads rate_limits from ~/.codex/sessions logs
+  agent-cockpit-notifications  # Only writer of the sidebar's notification list (add/remove/list), mkdir-locked
   wt-core                # Git worktree manager — create, list, prune subcommands
 claude/
   settings.json          # Claude Code settings fragment (hooks) merged by install.sh; @BIN@ = PREFIX/bin
@@ -31,6 +32,38 @@ Claude data comes from statusLine stdin (`rate_limits.five_hour/seven_day`), cap
 `${CLAUDE_CONFIG_DIR:-~/.claude}/agent-cockpit-statusline.cmd`. All scripts must run on macOS `/bin/bash` 3.2
 (no `declare -A`, guard empty arrays under `set -u`, write `${var}█` — never `$var` directly followed by a
 multibyte character). The sidebar measures itself with `stty size` (`tput` with silenced stderr reports 80x24).
+
+## Notifications (sidebar)
+
+A notification centre below the usage block, for any tool to publish to. The list is one file,
+`${XDG_STATE_HOME:-~/.local/state}/agent-cockpit/notifications.tsv` (`id<TAB>text<TAB>url`, oldest
+first, shared by all sessions). `agent-cockpit-notifications` is its only writer: `add TEXT [URL]`
+appends, `remove ID` rewrites without that line (tmp + mv) and prints it, both under a mkdir lock
+that is broken once older than 10 s (a killed writer), so an add isn't lost in a remove's
+rewrite. Text is cleaned of control characters; a URL must be http(s). The sidebar reads the file
+every ~2 s (`read -r -d ''`, no fork), cleans it again, and shows the oldest `AC_NOTIFY_SHOW`
+(default 4). Pending notifications reserve 2 rows before the usage block takes its share. Rows are
+cursor positions after the 12 launch options, and the cursor follows its notification's id when
+rows above it go: `↵` opens the link (`open`/`xdg-open`), `d` removes the row and logs it to
+`/tmp/<session>/notifications.log`. A link is an OSC 8 hyperlink (`id=` the notification's id, so
+tmux reuses its entry) around the trimmed text, so cmd+click opens the full URL; tmux passes it
+on when the client has the `hyperlinks` feature. Never print notification text with `%b` or in a
+printf format: it is data from other tools. `AC_NOTIFY_SHOW=0` turns the section off: the file is
+never read, nothing is reserved, and the cursor stays on the launch options.
+
+## Pane under the sidebar
+
+`AC_SIDEBAR_BOTTOM="<command>"` (read at session creation) splits the sidebar's column: the launcher
+creates the pane with no size (`split-window -v -d -P -F`), types the command into its shell with
+`send-keys -l` (literal: no key names, no tmux command parsing), titles it after the command's
+basename with `allow-set-title off`, and binds `prefix + F6`; a terminal under 40 lines skips it.
+The sidebar owns its height: on every render `fit_pane` checks `#{pane_at_bottom}` and, with a pane
+below, resizes its own pane to `fixed_rows` + `usage_want` + the notification rows (the same helpers
+the render uses, so there is one source for the sidebar's height). After a resize the frame is drawn
+on the loop's next turn, because the resize's SIGWINCH can land before `RENDER_NEEDED=0` and be lost.
+Never while the window is zoomed (`#{window_zoomed_flag}`): resizing any pane unzooms it. A fit that
+is skipped (zoomed) or clamped stays pending and the main loop renders again every 5 s, because
+unzooming doesn't resize the sidebar, so nothing else would make it render.
 
 ## `kb` — Personal Knowledge Base helper
 
@@ -81,7 +114,9 @@ agent-cockpit --help           # Show help
 ## Keyboard Shortcuts (inside tmux session)
 
 - `prefix + F1-F4` — Focus Agent 1–4
-- `prefix + F5` — Focus the sidebar (`↑↓` + `↵` opens GoLand / VS Code / Terminal for an agent's folder)
+- `prefix + F5` — Focus the sidebar (`↑↓` + `↵` opens GoLand / VS Code / Terminal for an agent's folder;
+  in the notifications, `↵` opens a row's link and `d` removes it)
+- `prefix + F6` — Focus the pane under the sidebar (only with `AC_SIDEBAR_BOTTOM`)
 
 ## Session Architecture
 

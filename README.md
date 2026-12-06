@@ -37,10 +37,16 @@ agent-cockpit list             # List all active sessions
 |---|---|
 | `prefix + F1-F4` | Focus Agent 1–4 |
 | `prefix + F5` | Focus sidebar |
+| `prefix + F6` | Focus the pane under the sidebar (with `AC_SIDEBAR_BOTTOM`) |
 
 ### Sidebar
 
-Each agent's entry shows its folder and three options (`↑↓` to pick, `↵` to open):
+Each agent's entry shows its folder, three options (`↑↓` to pick, `↵` to open) and one status row:
+`◉ Done`, or `◉ Needs input · <what Claude asks>`, trimmed to the pane's width.
+
+Below the agents (and the usage block) is a notification centre: see
+[Notifications in the sidebar](#notifications-in-the-sidebar). A program of your own can run in a
+pane under the sidebar: see [A pane under the sidebar](#a-pane-under-the-sidebar).
 
 - **GoLand** / **VS Code** — open the folder in the IDE.
 - **Terminal** — a shell in a popup over the whole layout, started in that folder (or `~` if the
@@ -191,6 +197,84 @@ Caveats:
   `bin/agent-cockpit-statusline` blanks the statusline in every Claude session until you switch back.
 - A project-level `.claude/settings.json` with its own `statusLine` overrides the wrapper for that
   project; other sessions still keep the shared numbers fresh.
+
+## Notifications in the sidebar
+
+Below the usage block, the sidebar keeps a notification centre that any tool can publish to: a
+build that finished, a job that needs a look, a ticket a bot answered.
+
+```bash
+agent-cockpit-notifications add "PROJ-123 answered · PR #42" "https://example.com/issue/123"
+agent-cockpit-notifications add "nightly build done"      # text only, no link
+```
+
+```
+├─ notifications · 6 ───────────┤
+  ◇ PROJ-123 answered · PR #42
+  ◆ nightly build done
+  ◇ PROJ-124 needs info · retry…
+  ◇ deploy finished: api v1.4
+└── ↑↓ · ↵ open · d del ────────┘
+```
+
+- Each notification is one row, oldest first. The sidebar shows the oldest 4 (`AC_NOTIFY_SHOW`
+  changes that); the header counts all of them. Removing one brings the next one in.
+- `↑↓` moves from the agents' options into the list. `↵` opens the row's link, `d` removes the row,
+  wherever it is in the list.
+- A link sits behind the text (an OSC 8 hyperlink), so the row can be short and cmd+click in iTerm2
+  still opens the full URL. Inside tmux that needs a terminal tmux knows supports hyperlinks
+  (`tmux display -p '#{client_termfeatures}'` lists `hyperlinks`).
+- The list is shared by every cockpit session and lives in
+  `~/.local/state/agent-cockpit/notifications.tsv`. Write it only through
+  `agent-cockpit-notifications` (`add`, `remove ID`, `list`, `path`): it locks the file, so a new
+  notification isn't lost while the sidebar removes one. Text is one line of plain text; a link
+  must be `http(s)`.
+- With pending notifications the section keeps at least its header and one row, even when the
+  pane is too short for the usage block.
+- A row removed with `d` is written to `/tmp/<session>/notifications.log`; add it again with
+  `agent-cockpit-notifications add` if that was a mistake.
+
+`AC_NOTIFY_SHOW` is read when the sidebar starts, like `AC_USAGE`. `AC_NOTIFY_SHOW=0` turns the
+section off, for example when the pane under the sidebar shows your notifications instead.
+
+## A pane under the sidebar
+
+`AC_SIDEBAR_BOTTOM` runs a command of your choice in a pane below the sidebar, such as a terminal
+inbox, a monitor or a log tail:
+
+```sh
+export AC_SIDEBAR_BOTTOM="htop"   # any command; read when the session is created
+export AC_NOTIFY_SHOW=0           # optional: no notification section in the sidebar
+```
+
+Put both in your shell's startup file (such as `~/.zshrc`, next to `AC_USAGE`), so that every new
+session gets the pane; set only for one launch, they apply to that session alone.
+
+```
+┌──────────┐
+│ Cockpit  │  the sidebar: exactly as tall as what it shows
+├──────────┤
+│ htop     │  the pane below: the rest of the column
+└──────────┘
+```
+
+- The sidebar keeps its pane exactly as tall as what it shows, and resizes it when that changes
+  (the usage block, the notifications) or the terminal does. The pane below gets the rest of the
+  column, so the program in it must handle a resize.
+- The command runs in a shell, so quitting it leaves a prompt where you can start it again.
+- The pane is titled after the command's name, has the sidebar's background, and `prefix + F6`
+  focuses it. Clicks reach it, since the session turns the tmux mouse on.
+- A terminal shorter than 40 lines leaves the pane out.
+
+To add the pane to a running session, split the sidebar's pane, start the command in the new
+pane's shell, and restart the sidebar (`prefix + F5`, `Ctrl-C`, then `agent-cockpit-sidebar
+ac-<name>`), so that it sizes itself:
+
+```sh
+sidebar=$(tmux show-environment -t ac-<name> SIDEBAR_PANE | cut -d= -f2)
+pane=$(tmux split-window -v -d -P -F '#{pane_id}' -t "$sidebar")
+tmux send-keys -t "$pane" -l -- "htop" && tmux send-keys -t "$pane" Enter
+```
 
 ## License
 
